@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "test:weekly-feature": "tsx --test scripts/weekly-gyeonggi-feature.test.ts",
-    "test:world-local": "tsx --test scripts/world-local.test.ts"
+    "test:world-local": "tsx --test scripts/world-local.test.ts",
+    "test:daily-news": "node --experimental-test-module-mocks --import tsx --test scripts/daily-gyeonggi-news.test.ts"
   },
   "dependencies": {
     "@ai-sdk/gateway": "4.0.75",

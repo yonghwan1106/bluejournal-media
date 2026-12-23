@@ -244,7 +244,7 @@ function slug(value: string): string {
   return ascii || `item-${Date.now()}`;
 }
 
-function splitParagraphs(text: string): string[] {
+function splitParagraphs(text: string, scopedYonginBody = false): string[] {
   const blocked = [
     "문의:",
     "목록",
@@ -269,34 +269,33 @@ function splitParagraphs(text: string): string[] {
     "다운로드",
     "붙임",
   ];
+  // A verified Yongin content cell excludes attachments and the navigation footer.
+  // Preserve its short instructions and sentences beginning with words such as 목록.
+  const isBodyLine = (line: string) =>
+    scopedYonginBody
+      ? line.length > 0 &&
+        !/^(?:목록(?:보기)?|이전글|다음글|바로보기|미리보기|다운로드)$/.test(line) &&
+        !/^본 저작물은\s*["“]?공공누리/.test(line)
+      : line.length >= 18 &&
+        !blocked.some((word) => line.startsWith(word)) &&
+        !/내려받기\s*바로보기/.test(line) &&
+        !/\.(hwpx?|jpe?g|png|pdf|webp)\b/i.test(line);
   const normalized = cleanText(text);
   let lines = normalized
     .split(/\n+/)
     .map((line) => normalizeInline(line))
-    .filter(
-      (line) =>
-        line.length >= 18 &&
-        !blocked.some((word) => line.startsWith(word)) &&
-        !/내려받기\s*바로보기/.test(line) &&
-        !/\.(hwpx?|jpe?g|png|pdf|webp)\b/i.test(line),
-    );
+    .filter(isBodyLine);
 
   if (lines.length <= 2) {
     lines = normalized
       .replace(/\s+/g, " ")
       .split(/(?<=[.?!다”"]) /)
       .map((line) => normalizeInline(line))
-      .filter(
-        (line) =>
-          line.length >= 18 &&
-          !blocked.some((word) => line.startsWith(word)) &&
-          !/\.(hwpx?|jpe?g|png|pdf|webp)\b/i.test(line),
-      );
+      .filter(isBodyLine);
   }
 
   const result: string[] = [];
   for (const line of lines) {
-    if (result.length >= 7) break;
     if (line.length <= 420) {
       result.push(line);
       continue;
@@ -306,13 +305,12 @@ function splitParagraphs(text: string): string[] {
       if ((chunk + " " + sentence).trim().length > 320 && chunk) {
         result.push(chunk.trim());
         chunk = "";
-        if (result.length >= 7) break;
       }
       chunk = `${chunk} ${sentence}`.trim();
     }
-    if (chunk && result.length < 7) result.push(chunk);
+    if (chunk) result.push(chunk);
   }
-  return result.slice(0, 7);
+  return result;
 }
 
 function buildBody(params: {
@@ -791,11 +789,16 @@ export async function extractArticle(
   let body = "";
   let imageUrl: string | null = null;
   let summary = "";
+  // Full-body publication is safe when a dedicated article content element is
+  // present. Keep the existing bounded behavior for heuristic/page-wide fallbacks
+  // until the remaining source layouts have independent regression fixtures.
+  let hasScopedBody = false;
 
   if (item.type === "gnews") {
     title = normalizeInline($(".brief_detail h3").first().text()) || titleFromMeta || title;
     sourceDate = normalizeInline($(".postinfo").text()).match(/\d{4}\.\d{2}\.\d{2}/)?.[0] || "";
     summary = normalizeInline($(".brief_detail .wrap > ul li").first().text().replace(/^○\s*/, ""));
+    hasScopedBody = $(".postBody").length > 0;
     body = normalizeInline($(".postBody").last().text());
     imageUrl = pickImage($, item.sourceUrl, ["/OP_UPDATA/"]) || null;
   } else if (item.type === "incheon") {
@@ -805,6 +808,7 @@ export async function extractArticle(
       title;
     sourceDate = normalizeDateToken($(".board-view-meta").text());
     summary = normalizeInline($(".board-view-title-small .board-view-title").first().text()).replace(/^-+\s*|\s*-+$/g, "");
+    hasScopedBody = $(".board-view-contents").length > 0;
     body = elementTextWithBreaks($, ".board-view-contents", pageText);
     imageUrl = pickImage($, item.sourceUrl, ["/comm/getImage?srvcId=ReportData"]) || null;
   } else if (item.type === "incheon_council") {
@@ -813,6 +817,7 @@ export async function extractArticle(
     imageUrl =
       pickImage($, item.sourceUrl, ["/images/bbs/report/"]) ||
       pickAttachmentImage($, item.sourceUrl);
+    hasScopedBody = $(".board_view .detail").length > 0;
     body = elementTextWithBreaks($, ".board_view .detail", pageText);
   } else if (item.type === "seongnam") {
     title = normalizeInline(pageText.match(/제목\s+(.+?)\s+등록일/)?.[1]) || titleFromMeta || title;
@@ -829,6 +834,7 @@ export async function extractArticle(
     title = normalizeInline($(".p-table__subject_text").first().text()) || titleFromMeta || title;
     sourceDate = normalizeDateToken($(".p-table__subject").first().text()) || normalizeDateToken($(".p-table").first().text());
     imageUrl = pickAttachmentImage($, item.sourceUrl);
+    hasScopedBody = $(".p-table__content.fulltext").length > 0;
     body = elementTextWithBreaks($, ".p-table__content.fulltext", pageText)
       .replace(/보도일시\s+20\d{2}[./-]\d{1,2}[./-]\d{1,2}\.?\([^)]+\)/, "")
       .replace(/담당부서\s+.+?담당공무원\s+[^\\n]+/, "");
@@ -845,8 +851,15 @@ export async function extractArticle(
     title = normalizeInline(pageText.match(/제목\s+(.+?)\s+부서명/)?.[1]) || titleFromMeta || title;
     sourceDate = pageText.match(/등록일자\s+(20\d{2}-\d{2}-\d{2})/)?.[1] || "";
     imageUrl = pickImage($, item.sourceUrl, ["/webcontent/upload/bbs/"]);
-    body = pageText.split(/등록일자\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}/).pop() || pageText;
-    body = body.split(/본 저작물은|이전글|다음글|목록/)[0].trim().replace(/시\?도의원/g, "시·도의원");
+    // The .txt element in tview_desc is the press release, not the surrounding
+    // files, license, previous/next article links or site footer. In particular,
+    // do not split at every occurrence of the ordinary word 목록.
+    const selector = "#contentsTable td.tview_desc .txt";
+    hasScopedBody = $(selector).length > 0;
+    if (!hasScopedBody) {
+      throw new Error("용인 본문 영역을 확인하지 못함");
+    }
+    body = elementTextWithBreaks($, selector).replace(/시\?도의원/g, "시·도의원");
   } else if (item.type === "ggc") {
     const viewText = cleanText($(".board_view").first().text()) || pageText;
     title = normalizeInline($(".board_view h4").first().text()) || normalizeInline(viewText.split(/\n/)[0]) || title;
@@ -862,11 +875,13 @@ export async function extractArticle(
     title = item.listedTitle || titleFromMeta || title;
     sourceDate = normalizeDateToken(viewText);
     imageUrl = pickImage($, item.sourceUrl, ["/attach/bbs/"]) || pickAttachmentImage($, item.sourceUrl);
+    hasScopedBody = $(".board_contents").length > 0;
     body = elementTextWithBreaks($, ".board_contents", viewText);
   } else if (item.type === "hwaseong_council") {
     title = normalizeInline($(".board_view .subject").first().text()) || titleFromMeta || title;
     sourceDate = normalizeDateToken($(".board_view .date").first().text());
     imageUrl = pickImage($, item.sourceUrl, ["/upload/board/cns03/"]) || pickHwaseongCouncilDownload($, item.sourceUrl);
+    hasScopedBody = $(".contentview").length > 0;
     body = elementTextWithBreaks($, ".contentview", pageText);
   }
 
@@ -885,9 +900,11 @@ export async function extractArticle(
   if (!effectiveImage) {
     throw new SkipArticleError("skip_no_image", "이미지 없는 자료 제외");
   }
-  const paragraphs = splitParagraphs(body)
-    .filter((paragraph) => !title.includes(paragraph) && !paragraph.includes(title))
-    .slice(0, 7);
+  const allParagraphs = splitParagraphs(body, item.type === "yongin")
+    .filter((paragraph) => hasScopedBody
+      ? paragraph !== title
+      : !title.includes(paragraph) && !paragraph.includes(title));
+  const paragraphs = hasScopedBody ? allParagraphs : allParagraphs.slice(0, 7);
   const minParagraphs = item.type === "incheon_council" ? 1 : 3;
   if (paragraphs.length < minParagraphs) {
     throw new Error(`본문 추출 부족: ${paragraphs.length} paragraphs`);
